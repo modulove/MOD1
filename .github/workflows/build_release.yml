@@ -1,7 +1,8 @@
 name: Build and Release Firmware
 
 on:
-  # Allows you to run this workflow manually from the Actions tab
+  # Allows you to run this workflow manually from the Actions tab. A manual run builds everything
+  # and checks the site deploy token, without a release and without deploying the site.
   workflow_dispatch:
   # Workflow executes on semantic version tag - both spellings (v0.0.7 and v.0.0.7) publish a release.
   # A manual run only builds artifacts; the release and the website update need a tag.
@@ -9,14 +10,25 @@ on:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
       - 'v.[0-9]+.[0-9]+.[0-9]+'
+  # Pull requests are built too (no release); the .hex files are attached to the workflow run
+  # as artifacts
+  pull_request:
 
+# Read-only by default; only the release job writes (it creates the release).
 permissions:
-  contents: write
+  contents: read
+
+# A new push to a pull request cancels its run still in progress. Release runs are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build_mod1:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
+      fail-fast: false
       matrix:
         firmware: [
           "MOD1_3LFO",
@@ -64,31 +76,44 @@ jobs:
 
     steps:
       - name: Clone repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: recursive
 
+      # Fixed versions of the CLI and the platforms, so a new release of one cannot change a
+      # firmware unnoticed. To update one, change its version here and check the build.
       - name: Setup Arduino CLI
-        uses: arduino/setup-arduino-cli@v1.1.1
+        uses: arduino/setup-arduino-cli@v2.1.0
+        with:
+          version: 1.6.0
 
-      - name: Install Arduino platform and libraries
+      - name: Install Arduino platform
         run: |
           arduino-cli core update-index
-          arduino-cli core install arduino:avr
+          arduino-cli core install arduino:avr@1.8.8
 
       - name: Install LGT8F328P platform
         if: startsWith(matrix.board, 'lgt8fx:')
+        env:
+          LGT8FX_INDEX: https://raw.githubusercontent.com/dbuezas/lgt8fx/master/package_lgt8fx_index.json
         run: |
-          arduino-cli config init
-          arduino-cli config add board_manager.additional_urls https://raw.githubusercontent.com/dbuezas/lgt8fx/master/package_lgt8fx_index.json
-          arduino-cli core update-index
-          arduino-cli core install lgt8fx:avr@2.0.7
+          arduino-cli core update-index --additional-urls "$LGT8FX_INDEX"
+          arduino-cli core install lgt8fx:avr@2.0.7 --additional-urls "$LGT8FX_INDEX"
+
+      - name: Show toolchain
+        run: |
+          arduino-cli version
+          arduino-cli core list
 
       - name: Compile sketch and rename output file for release
         working-directory: ./Firmware
+        env:
+          FIRMWARE: ${{ matrix.firmware }}
+          BOARD: ${{ matrix.board }}
+          BOARDPATH: ${{ matrix.boardpath }}
         run: |
           # Map firmware names to their directory names
-          case "${{ matrix.firmware }}" in
+          case "$FIRMWARE" in
             "MOD1_3LFO")
               SKETCH_DIR="3lfo"
               ;;
@@ -157,53 +182,104 @@ jobs:
               ;;
           esac
 
-          arduino-cli compile -v -b ${{ matrix.board}} ${SKETCH_DIR} -e --output-dir=./build/${{ matrix.boardpath }}
+          [ -n "$SKETCH_DIR" ] || { echo "::error::No sketch folder for $FIRMWARE"; exit 1; }
+          arduino-cli compile -v -b "$BOARD" "$SKETCH_DIR" -e --output-dir="./build/$BOARDPATH"
           mkdir -p ./release
-          cp ./build/${{ matrix.boardpath }}/${SKETCH_DIR}.ino.hex ./release/${{ matrix.firmware }}.${{ matrix.boardpath }}.hex
+          cp "./build/$BOARDPATH/$SKETCH_DIR.ino.hex" "./release/$FIRMWARE.$BOARDPATH.hex"
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-artifacts-${{ matrix.boardpath }}-${{ matrix.firmware }}
           path: ./Firmware/release/*.hex
+          if-no-files-found: error
 
   release:
     needs: [build_mod1]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: releases/
 
       - name: Display structure of downloaded files
         run: ls -R
 
-      - name: Note that manual runs do not publish
+      - name: Note that runs without a tag do not publish
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        run: echo "::notice::Manual run - the hex files are build artifacts only. Push a tag (v0.0.7 or v.0.0.7) to publish a release and update the web uploader."
+        run: echo "::notice::No tag - the hex files are build artifacts only. Push a tag (v0.0.7 or v.0.0.7) to publish a release and update the web uploader."
 
       - name: Create Release and attach files
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3.0.5
         if: startsWith(github.ref, 'refs/tags/')
         with:
           files: releases/**/*.hex
           generate_release_notes: true
 
-  # Trigger the Hugo deployment on modulove.github.io after successful release
+  # Trigger the Hugo deployment on modulove.github.io after a release. The default GITHUB_TOKEN
+  # cannot start a workflow in another repository, so this needs a credential of its own:
+  # - the deploy GitHub App, once it is set up (repository variable DEPLOY_APP_CLIENT_ID and
+  #   secret DEPLOY_APP_PRIVATE_KEY): a fresh one-hour token for every run, nothing expires;
+  # - otherwise the personal access token MODULOVE_DEPLOY_TOKEN, which expires: every run shows
+  #   its expiry date and warns 45 days ahead.
+  # A manual run of this workflow checks the credential without deploying.
   trigger_hugo_deploy:
     needs: [release]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/')
+    timeout-minutes: 5
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     steps:
-      - name: Trigger Hugo deployment workflow
-        uses: actions/github-script@v7
+      - name: Get a token from the deploy GitHub App
+        id: app
+        if: vars.DEPLOY_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@v3
         with:
-          github-token: ${{ secrets.MODULOVE_DEPLOY_TOKEN }}
+          client-id: ${{ vars.DEPLOY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DEPLOY_APP_PRIVATE_KEY }}
+          owner: modulove
+          repositories: modulove.github.io
+          permission-actions: write
+
+      - name: Trigger Hugo deployment workflow
+        uses: actions/github-script@v9
+        env:
+          VIA_APP: ${{ steps.app.outputs.token != '' }}
+        with:
+          github-token: ${{ steps.app.outputs.token || secrets.MODULOVE_DEPLOY_TOKEN }}
           script: |
-            await github.rest.actions.createWorkflowDispatch({
-              owner: 'modulove',
-              repo: 'modulove.github.io',
-              workflow_id: 'hugo.yml',
-              ref: 'main'
-            });
+            const target = { owner: 'modulove', repo: 'modulove.github.io', workflow_id: 'hugo.yml' };
+            const fix = 'Renew the token (or set up the deploy app), then run the site workflow ' +
+              '"Deploy Hugo site to Pages" by hand so this release reaches the site.';
+            let res;
+            try {
+              res = await github.rest.actions.getWorkflow(target);
+            } catch (e) {
+              core.setFailed(`The deploy credential cannot reach ${target.repo} (HTTP ${e.status}). ${fix}`);
+              return;
+            }
+            if (process.env.VIA_APP === 'true') {
+              core.info('Credential: deploy GitHub App (one-hour token, nothing expires)');
+            } else {
+              const exp = res.headers['github-authentication-token-expiration'];
+              if (!exp) {
+                core.info('Credential: MODULOVE_DEPLOY_TOKEN, no expiry date');
+              } else {
+                let t = Date.parse(exp);
+                if (isNaN(t)) t = Date.parse(exp.replace(' ', 'T').replace(' UTC', 'Z').replace(/ ([+-]\d\d)(\d\d)$/, '$1:$2'));
+                const days = Math.floor((t - Date.now()) / 86400000);
+                core.info(`Credential: MODULOVE_DEPLOY_TOKEN, expires ${exp} (in ${days} days)`);
+                if (isNaN(days) || days < 45) {
+                  core.warning(`MODULOVE_DEPLOY_TOKEN expires ${exp}. After that, releases no longer reach the site. ${fix}`);
+                }
+              }
+            }
+            if (!context.ref.startsWith('refs/tags/')) {
+              core.info('Manual run: credential checked, the site is not deployed.');
+              return;
+            }
+            await github.rest.actions.createWorkflowDispatch({ ...target, ref: 'main' });
+            core.info('Site deploy started.');
